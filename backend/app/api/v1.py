@@ -26,15 +26,15 @@ class _Req(BaseModel):
 
 
 class AssetCreate(_Req):
-    path: str = Field(description="YOLO dataset directory (absolute, or relative to an allowed data root, e.g. 'test/dataset')")
-    name: str | None = None
-    contributor_id: str | None = None
+    path: PathText = Field(description="YOLO dataset directory (absolute, or relative to an allowed data root, e.g. 'test/dataset')")
+    name: ShortText | None = None
+    contributor_id: ShortText | None = None
 
 
 class AssessmentCreate(_Req):
     asset_id: str | None = None
-    dataset_path: str | None = Field(None, description="convenience: register this dataset and assess it in one call")
-    contributor_id: str | None = None
+    dataset_path: PathText | None = Field(None, description="convenience: register this dataset and assess it in one call")
+    contributor_id: ShortText | None = None
     assessment_type: Literal["DATASET_INTEGRITY", "MODEL_INTEGRITY", "PROVENANCE", "DISTRIBUTION_SHIFT"] = "DATASET_INTEGRITY"
     reference_asset_ids: list[str] = []
     options: dict = {}
