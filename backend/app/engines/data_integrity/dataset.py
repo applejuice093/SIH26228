@@ -45,7 +45,8 @@ def _read_names(root: Path) -> list[str]:
         return []
     names: dict[int, str] = {}
     in_names = False
-    for raw in y.read_text().splitlines():
+    # errors="replace": a stray non-UTF-8 byte in data.yaml should not abort registration.
+    for raw in y.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.rstrip()
         if line.startswith("names:"):
             in_names = True
@@ -81,7 +82,13 @@ def load_yolo(root: str | Path) -> YoloDataset:
         if s.label_path is None:
             s.label_errors.append("missing label file")
         else:
-            for i, row in enumerate(s.label_path.read_text().splitlines()):
+            try:
+                text = s.label_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                # A binary or mis-encoded label file is a structural error, not a crash.
+                s.label_errors.append("label file is not valid UTF-8 text")
+                text = ""
+            for i, row in enumerate(text.splitlines()):
                 parts = row.split()
                 if not parts:
                     continue
