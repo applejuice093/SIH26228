@@ -58,7 +58,8 @@ def _read_names(root: Path) -> list[str]:
             if not line.startswith(" "):
                 break
             k, _, v = line.strip().partition(":")
-            if k.strip().lstrip("-").strip().isdigit():
+            k = k.strip().lstrip("-").strip()   # "  - 0: car" -> "0"; int("- 0") would raise
+            if k.isascii() and k.isdigit():
                 names[int(k)] = v.strip().strip("'\"")
     return [names[i] for i in sorted(names)]
 
