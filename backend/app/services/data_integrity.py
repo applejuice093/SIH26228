@@ -41,6 +41,9 @@ class DataIntegrityService:
 
     # ------------------------------------------------------------------ assets
     def _resolve_dataset(self, path: str) -> Path:
+        if "\x00" in path:
+            # os.stat() raises ValueError on NUL bytes, which used to surface as an HTTP 500.
+            raise ApiError(422, "VALIDATION_ERROR", "dataset path contains a NUL byte")
         p = Path(path)
         if not p.is_absolute():
             # relative paths are resolved against each allowed root (e.g. "test/dataset")
