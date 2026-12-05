@@ -279,6 +279,8 @@ class DataIntegrityService:
         # must not drop each other's entry from incident["dispositions"].
         with self.store.transaction():
             f = self.get("finding", finding_id)
+            if f["status"] == "CLOSED":
+                raise ApiError(409, "FINDING_CLOSED", f"finding {finding_id} is already CLOSED; record a new assessment instead")
             seq = self.store.next_seq("disposition")
             ev = self.audit.append(f"DISPOSITION_{action}", [finding_id] + f["affected_asset_ids"], {"reason": reason}, actor_id=actor_id)
             d = {"disposition_id": f"DSP-{seq}", "finding_id": finding_id, "action": action, "reason": reason,
