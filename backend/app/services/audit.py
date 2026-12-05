@@ -34,7 +34,16 @@ def _key(path: Path) -> bytes:
         else:
             with os.fdopen(fd, "w") as fh:
                 fh.write(secrets.token_hex(32))
-    return bytes.fromhex(path.read_text().strip())
+    raw = path.read_text().strip()
+    try:
+        key = bytes.fromhex(raw)
+    except ValueError:
+        key = b""
+    if len(key) < 16:
+        # A truncated or hand-edited key would silently weaken every signature.
+        raise RuntimeError(f"audit key at {path} is not a hex key of at least 16 bytes; restore it or delete it "
+                           "to start a new chain (old events will then fail signature checks)")
+    return key
 
 
 def _digest(ev: dict) -> str:
