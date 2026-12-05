@@ -57,7 +57,7 @@ class Audit:
         self.key = _key(key_path)
 
     def append(self, event_type: str, subject_ids: list[str], payload: dict | None = None, actor_id: str = "SYSTEM") -> dict:
-        with self.store._lock:
+        with self.store.transaction():
             events = self.store.list(KIND)
             seq = (events[-1]["sequence"] + 1) if events else 1
             ev = {
