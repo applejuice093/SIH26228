@@ -38,14 +38,21 @@ cd backend && pytest -q
 | GET | `/findings/{id}` | |
 | GET | `/evidence`, `/evidence/{id}` | doc 12 evidence records (filters: `assessment_id`, `detector`, `asset_id`); an extension to doc 17 |
 | GET | `/incidents`, `/incidents/{id}`, `/incidents/{id}/graph`, `/incidents/{id}/timeline`, `/incidents/{id}/objective` | objective returns `[]` (inference not implemented) |
-| POST | `/dispositions` | records the analyst action and appends an audit event; QUARANTINE marks the dataset asset QUARANTINED |
+| POST | `/dispositions` | records the analyst action and appends an audit event; QUARANTINE marks the dataset asset QUARANTINED. ACCEPT, QUARANTINE and ROLLBACK close the finding; a further disposition on a CLOSED finding returns 409 `FINDING_CLOSED` |
 | GET | `/audit/events` | |
 | POST | `/audit/verify` | hash chain + HMAC signature check |
 | GET | `/capabilities` | honest list of what is and isn't implemented |
 | POST | `/provenance/verify` | 501 `CAPABILITY_NOT_IMPLEMENTED` |
 
+Text fields are trimmed and must not be blank: `name`, `contributor_id` and `actor_id` take up to 200 characters,
+`reason` up to 2000 and dataset paths up to 1024. Longer or whitespace-only values return 422 `VALIDATION_ERROR`.
+Image symlinks that point outside the dataset directory are skipped during ingest, and label files that are not
+UTF-8 text are counted as structural errors.
+
 Errors use `{"error": {"code", "message", "recoverable", ...}}`. Records persist in SQLite at `CVTRUST_DB`
-(default `backend/var/cvtrust.sqlite3`); the audit HMAC key lives at `CVTRUST_AUDIT_KEY` (default `backend/var/audit.key`).
+(default `backend/var/cvtrust.sqlite3`); the audit HMAC key lives at `CVTRUST_AUDIT_KEY` (default `backend/var/audit.key`). The key file is created with mode 0600.
+Keep it out of git and back it up with the database: if it is lost or edited, the app refuses to start, and a new key makes
+every older event fail `signatures_valid`.
 
 Scan the held-out TEST split:
 
