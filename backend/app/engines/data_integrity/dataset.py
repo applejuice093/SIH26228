@@ -69,7 +69,12 @@ def load_yolo(root: str | Path) -> YoloDataset:
         raise FileNotFoundError(f"{img_dir} not found (expected YOLO layout images/ + labels/)")
     names = _read_names(root)
     samples = []
+    real_root = root.resolve()
     for p in sorted(x for x in img_dir.rglob("*") if x.suffix.lower() in IMAGE_EXTS):
+        # The API only checks that the dataset directory is under an allowed data root;
+        # a symlink inside images/ could still point anywhere on disk. Skip those.
+        if not p.resolve().is_relative_to(real_root) or not p.is_file():
+            continue
         rel = p.relative_to(root)
         lp = root / "labels" / p.relative_to(img_dir).with_suffix(".txt")
         s = Sample(rel.as_posix(), p, lp if lp.exists() else None, "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest())
