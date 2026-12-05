@@ -1,10 +1,10 @@
 """/api/v1 routes (docs/17_API_CONTRACT.md). Handlers stay thin; logic lives in app/services."""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.services.data_integrity import ApiError, DataIntegrityService
 
@@ -12,6 +12,13 @@ router = APIRouter()
 
 Severity = Literal["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
 FindingStatus = Literal["OPEN", "UNDER_REVIEW", "CLOSED"]
+
+
+# Free-text fields end up in SQLite, the audit chain and the console UI: trim them,
+# refuse whitespace-only values and cap their size.
+ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+LongText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+PathText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)]
 
 
 class _Req(BaseModel):
@@ -36,8 +43,8 @@ class AssessmentCreate(_Req):
 class DispositionCreate(_Req):
     finding_id: str
     action: Literal["ACCEPT", "MONITOR", "REVIEW", "QUARANTINE", "ROLLBACK"]
-    reason: str = Field(min_length=1)
-    actor_id: str = Field(min_length=1)
+    reason: LongText
+    actor_id: ShortText
 
 
 def svc(request: Request) -> DataIntegrityService:
