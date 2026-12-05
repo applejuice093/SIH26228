@@ -162,10 +162,12 @@ class DataIntegrityService:
 
     @staticmethod
     def _run_flip(ds):
-        cfg = th.load()["detectors"][label_flip.DETECTOR]
+        # for_detector() gives a clear error for a hand-edited config instead of a bare KeyError.
+        thresholds = th.for_detector(label_flip.DETECTOR)
+        params = th.load()["detectors"][label_flip.DETECTOR].get("params") or {}
         if not embeddings.available():
             raise embeddings.EncoderUnavailable("ResNet-18 weights not available locally")
-        return label_flip.detect(ds, cfg["thresholds"], label_flip.FlipParams(**cfg["params"]))[0]
+        return label_flip.detect(ds, thresholds, label_flip.FlipParams(**params))[0]
 
     @staticmethod
     def _rekey(e: Evidence, assessment_id: str) -> Evidence:
