@@ -1,5 +1,4 @@
 """Audit chain: key handling, tamper detection."""
-import json
 import stat
 
 import pytest
