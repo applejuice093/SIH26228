@@ -275,25 +275,27 @@ class DataIntegrityService:
         return d
 
     def dispose(self, finding_id: str, action: str, reason: str, actor_id: str) -> dict:
-        f = self.get("finding", finding_id)
+        # One transaction for the whole read-modify-write: two analysts acting at once
+        # must not drop each other's entry from incident["dispositions"].
         with self.store.transaction():
+            f = self.get("finding", finding_id)
             seq = self.store.next_seq("disposition")
             ev = self.audit.append(f"DISPOSITION_{action}", [finding_id] + f["affected_asset_ids"], {"reason": reason}, actor_id=actor_id)
             d = {"disposition_id": f"DSP-{seq}", "finding_id": finding_id, "action": action, "reason": reason,
                  "actor_id": actor_id, "created_at": ev["timestamp"], "audit_event_id": ev["event_id"]}
             self.store.put("disposition", d["disposition_id"], d, parent=finding_id, seq=seq)
-        f["status"] = "CLOSED" if action in ("ACCEPT", "QUARANTINE", "ROLLBACK") else "UNDER_REVIEW"
-        self.store.put("finding", finding_id, f)
-        if action == "QUARANTINE":
-            for aid in f["affected_asset_ids"]:
-                a = self.store.get("asset", aid)
-                if a:
-                    a["status"] = "QUARANTINED"
-                    self.store.put("asset", aid, a)
-        if f.get("incident_id"):
-            inc = self.store.get("incident", f["incident_id"])
-            if inc:
-                inc["dispositions"].append(d)
-                inc["state"] = "HUMAN_DISPOSITION"
-                self.store.put("incident", inc["incident_id"], inc)
+            f["status"] = "CLOSED" if action in ("ACCEPT", "QUARANTINE", "ROLLBACK") else "UNDER_REVIEW"
+            self.store.put("finding", finding_id, f)
+            if action == "QUARANTINE":
+                for aid in f["affected_asset_ids"]:
+                    a = self.store.get("asset", aid)
+                    if a:
+                        a["status"] = "QUARANTINED"
+                        self.store.put("asset", aid, a)
+            if f.get("incident_id"):
+                inc = self.store.get("incident", f["incident_id"])
+                if inc:
+                    inc["dispositions"].append(d)
+                    inc["state"] = "HUMAN_DISPOSITION"
+                    self.store.put("incident", inc["incident_id"], inc)
         return d
