@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,9 +25,25 @@ GENESIS = "0" * 64
 def _key(path: Path) -> bytes:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(secrets.token_hex(32))
-        path.chmod(0o600)
-    return bytes.fromhex(path.read_text().strip())
+        # Create the file already 0600 (O_EXCL also refuses to follow a planted
+        # symlink). write_text() + chmod() left the key world-readable for a moment.
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass  # another process created it first; read theirs below
+        else:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(secrets.token_hex(32))
+    raw = path.read_text().strip()
+    try:
+        key = bytes.fromhex(raw)
+    except ValueError:
+        key = b""
+    if len(key) < 16:
+        # A truncated or hand-edited key would silently weaken every signature.
+        raise RuntimeError(f"audit key at {path} is not a hex key of at least 16 bytes; restore it or delete it "
+                           "to start a new chain (old events will then fail signature checks)")
+    return key
 
 
 def _digest(ev: dict) -> str:
@@ -40,7 +57,7 @@ class Audit:
         self.key = _key(key_path)
 
     def append(self, event_type: str, subject_ids: list[str], payload: dict | None = None, actor_id: str = "SYSTEM") -> dict:
-        with self.store._lock:
+        with self.store.transaction():
             events = self.store.list(KIND)
             seq = (events[-1]["sequence"] + 1) if events else 1
             ev = {

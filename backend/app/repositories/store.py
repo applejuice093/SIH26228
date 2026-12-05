@@ -30,6 +30,14 @@ class Store:
         self._db.executescript(_SCHEMA)
         self._db.commit()
 
+    def transaction(self) -> threading.RLock:
+        """Hold the store lock across several calls, e.g. ``next_seq`` + ``put``.
+
+        Without it two concurrent writers (background assessments run in a thread
+        pool) can read the same next_seq and overwrite each other's record.
+        """
+        return self._lock
+
     def next_seq(self, kind: str) -> int:
         with self._lock:
             r = self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM docs WHERE kind=?", (kind,)).fetchone()

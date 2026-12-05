@@ -41,6 +41,9 @@ class DataIntegrityService:
 
     # ------------------------------------------------------------------ assets
     def _resolve_dataset(self, path: str) -> Path:
+        if "\x00" in path:
+            # os.stat() raises ValueError on NUL bytes, which used to surface as an HTTP 500.
+            raise ApiError(422, "VALIDATION_ERROR", "dataset path contains a NUL byte")
         p = Path(path)
         if not p.is_absolute():
             # relative paths are resolved against each allowed root (e.g. "test/dataset")
@@ -62,18 +65,19 @@ class DataIntegrityService:
         manifest = "\n".join(f"{s.sample_id} {s.sha256}" for s in ds.samples)
         digest = hashlib.sha256(manifest.encode()).hexdigest()
         size = sum(s.image_path.stat().st_size + (s.label_path.stat().st_size if s.label_path else 0) for s in ds.samples)
-        seq = self.store.next_seq("asset")
-        aid = f"AST-{seq:03d}"
-        asset = {
-            "asset_id": aid, "asset_type": "DATASET", "name": name or f"{p.parent.name}/{p.name} (YOLO)",
-            "sha256": "sha256:" + digest, "byte_size": size,
-            "source": {"contributor_id": contributor_id or "UNKNOWN", "submission_id": f"SUB-{seq:03d}"},
-            "created_at": _now(), "ingested_at": _now(), "status": "UNTRUSTED",
-            "path": str(p), "format": "YOLO", "sample_count": len(ds.samples),
-            "structural_errors": sum(len(s.label_errors) for s in ds.samples),
-            "manifest_digest_method": "sha256 over sorted '<sample_id> sha256:<hex>' lines",
-        }
-        self.store.put("asset", aid, asset, seq=seq)
+        with self.store.transaction():  # seq + put must not interleave with another writer
+            seq = self.store.next_seq("asset")
+            aid = f"AST-{seq:03d}"
+            asset = {
+                "asset_id": aid, "asset_type": "DATASET", "name": name or f"{p.parent.name}/{p.name} (YOLO)",
+                "sha256": "sha256:" + digest, "byte_size": size,
+                "source": {"contributor_id": contributor_id or "UNKNOWN", "submission_id": f"SUB-{seq:03d}"},
+                "created_at": _now(), "ingested_at": _now(), "status": "UNTRUSTED",
+                "path": str(p), "format": "YOLO", "sample_count": len(ds.samples),
+                "structural_errors": sum(len(s.label_errors) for s in ds.samples),
+                "manifest_digest_method": "sha256 over sorted '<sample_id> sha256:<hex>' lines",
+            }
+            self.store.put("asset", aid, asset, seq=seq)
         self.audit.append("ASSET_REGISTERED", [aid], {"sha256": asset["sha256"], "path": str(p)})
         return asset
 
@@ -90,14 +94,15 @@ class DataIntegrityService:
             raise ApiError(422, "ASSESSMENT_TYPE_NOT_SUPPORTED", f"{assessment_type} is not implemented yet; only DATASET_INTEGRITY")
         if asset["asset_type"] != "DATASET":
             raise ApiError(422, "ASSET_TYPE_MISMATCH", "DATASET_INTEGRITY needs a DATASET asset")
-        seq = self.store.next_seq("assessment")
-        asm = {
-            "assessment_id": f"ASM-{seq:03d}", "asset_id": asset_id, "assessment_type": assessment_type,
-            "status": "QUEUED", "progress": 0.0, "access_mode": "FILE_ONLY", "started_at": _now(), "finished_at": None,
-            "finding_ids": [], "evidence_ids": [], "incident_id": None, "options": options or {},
-            "detectors": {}, "errors": [],
-        }
-        self.store.put("assessment", asm["assessment_id"], asm, parent=asset_id, seq=seq)
+        with self.store.transaction():
+            seq = self.store.next_seq("assessment")
+            asm = {
+                "assessment_id": f"ASM-{seq:03d}", "asset_id": asset_id, "assessment_type": assessment_type,
+                "status": "QUEUED", "progress": 0.0, "access_mode": "FILE_ONLY", "started_at": _now(), "finished_at": None,
+                "finding_ids": [], "evidence_ids": [], "incident_id": None, "options": options or {},
+                "detectors": {}, "errors": [],
+            }
+            self.store.put("assessment", asm["assessment_id"], asm, parent=asset_id, seq=seq)
         self.audit.append("ASSESSMENT_STARTED", [asm["assessment_id"], asset_id], {"assessment_type": assessment_type})
         return asm
 
@@ -157,10 +162,12 @@ class DataIntegrityService:
 
     @staticmethod
     def _run_flip(ds):
-        cfg = th.load()["detectors"][label_flip.DETECTOR]
+        # for_detector() gives a clear error for a hand-edited config instead of a bare KeyError.
+        thresholds = th.for_detector(label_flip.DETECTOR)
+        params = th.load()["detectors"][label_flip.DETECTOR].get("params") or {}
         if not embeddings.available():
             raise embeddings.EncoderUnavailable("ResNet-18 weights not available locally")
-        return label_flip.detect(ds, cfg["thresholds"], label_flip.FlipParams(**cfg["params"]))[0]
+        return label_flip.detect(ds, thresholds, label_flip.FlipParams(**params))[0]
 
     @staticmethod
     def _rekey(e: Evidence, assessment_id: str) -> Evidence:
@@ -175,17 +182,18 @@ class DataIntegrityService:
         coverage = {"images_scanned": n_img, "detectors": asm["detectors"]}
 
         def add(evs: list[Evidence], summary: str, reason: str, sev: str, disp: str):
-            seq = self.store.next_seq("finding")
-            f = Finding(
-                finding_id=f"FND-{seq}", incident_id=None, assessment_id=asm["assessment_id"], contributor_id=contributor,
-                summary=summary, reason=reason, evidence_ids=[e.evidence_id for e in evs],
-                affected_asset_ids=[asset["asset_id"]], severity=sev,
-                confidence=round(sum(e.confidence for e in evs) / len(evs), 3), status="OPEN",
-                recommended_disposition=disp, limitations=evs[0].limitations, coverage=coverage,
-            ).model_dump()
-            f["detector"] = evs[0].detector
-            f["sample_asset_ids"] = sorted({a for e in evs for a in e.asset_ids})
-            self.store.put("finding", f["finding_id"], f, parent=asm["assessment_id"], seq=seq)
+            with self.store.transaction():
+                seq = self.store.next_seq("finding")
+                f = Finding(
+                    finding_id=f"FND-{seq}", incident_id=None, assessment_id=asm["assessment_id"], contributor_id=contributor,
+                    summary=summary, reason=reason, evidence_ids=[e.evidence_id for e in evs],
+                    affected_asset_ids=[asset["asset_id"]], severity=sev,
+                    confidence=round(sum(e.confidence for e in evs) / len(evs), 3), status="OPEN",
+                    recommended_disposition=disp, limitations=evs[0].limitations, coverage=coverage,
+                ).model_dump()
+                f["detector"] = evs[0].detector
+                f["sample_asset_ids"] = sorted({a for e in evs for a in e.asset_ids})
+                self.store.put("finding", f["finding_id"], f, parent=asm["assessment_id"], seq=seq)
             out.append(f)
 
         evs = by_det.get(patch_trigger.DETECTOR) or []
@@ -220,33 +228,34 @@ class DataIntegrityService:
         return out
 
     def _incident(self, asm: dict, asset: dict, findings: list[dict], by_det) -> dict:
-        seq = self.store.next_seq("incident")
-        iid = f"INC-{seq:03d}"
-        sev = _max_sev([f["severity"] for f in findings])
-        for f in findings:
-            f["incident_id"] = iid
-            self.store.put("finding", f["finding_id"], f, parent=asm["assessment_id"])
-        flip_ok = asm["detectors"].get(label_flip.DETECTOR, {}).get("status") == "SUCCEEDED"
-        inc = {
-            "incident_id": iid, "title": f"Data-integrity anomalies in {asset['name']}",
-            "state": "QUARANTINE_RECOMMENDED" if sev in ("HIGH", "CRITICAL") else "REVIEW_REQUIRED",
-            "severity": sev, "opened_at": _now(),
-            "summary": "; ".join(f["summary"] for f in findings) + ".",
-            "finding_ids": [f["finding_id"] for f in findings],
-            "evidence_ids": [e for f in findings for e in f["evidence_ids"]],
-            "blast_radius": [{"asset_id": asset["asset_id"], "relation": "scanned dataset", "risk": sev}],
-            "timeline": [
-                {"at": asset["ingested_at"], "label": f"{asset['source']['contributor_id']} dataset registered", "ref": asset["asset_id"]},
-                {"at": asm["started_at"], "label": "Data-integrity assessment started", "ref": asm["assessment_id"]},
-            ] + [{"at": _now(), "label": f["summary"], "ref": f["finding_id"], "severity": f["severity"]} for f in findings],
-            "limitations": ["Downstream lineage (training runs, models) is not linked yet, so blast radius covers only the scanned dataset.",
-                            "Objective inference (docs/08) is not implemented; no hypothesis is proposed."]
-                           + ([] if flip_ok else ["Label-flip detector unavailable (encoder weights missing)."]),
-            "coverage": {"data": "COVERED" if flip_ok else "PARTIAL", "model": "NOT_SUPPORTED",
-                         "provenance": "NOT_SUPPORTED", "drift": "NOT_SUPPORTED"},
-            "dispositions": [], "assessment_id": asm["assessment_id"], "asset_id": asset["asset_id"],
-        }
-        self.store.put("incident", iid, inc, parent=asm["assessment_id"], seq=seq)
+        with self.store.transaction():
+            seq = self.store.next_seq("incident")
+            iid = f"INC-{seq:03d}"
+            sev = _max_sev([f["severity"] for f in findings])
+            for f in findings:
+                f["incident_id"] = iid
+                self.store.put("finding", f["finding_id"], f, parent=asm["assessment_id"])
+            flip_ok = asm["detectors"].get(label_flip.DETECTOR, {}).get("status") == "SUCCEEDED"
+            inc = {
+                "incident_id": iid, "title": f"Data-integrity anomalies in {asset['name']}",
+                "state": "QUARANTINE_RECOMMENDED" if sev in ("HIGH", "CRITICAL") else "REVIEW_REQUIRED",
+                "severity": sev, "opened_at": _now(),
+                "summary": "; ".join(f["summary"] for f in findings) + ".",
+                "finding_ids": [f["finding_id"] for f in findings],
+                "evidence_ids": [e for f in findings for e in f["evidence_ids"]],
+                "blast_radius": [{"asset_id": asset["asset_id"], "relation": "scanned dataset", "risk": sev}],
+                "timeline": [
+                    {"at": asset["ingested_at"], "label": f"{asset['source']['contributor_id']} dataset registered", "ref": asset["asset_id"]},
+                    {"at": asm["started_at"], "label": "Data-integrity assessment started", "ref": asm["assessment_id"]},
+                ] + [{"at": _now(), "label": f["summary"], "ref": f["finding_id"], "severity": f["severity"]} for f in findings],
+                "limitations": ["Downstream lineage (training runs, models) is not linked yet, so blast radius covers only the scanned dataset.",
+                                "Objective inference (docs/08) is not implemented; no hypothesis is proposed."]
+                               + ([] if flip_ok else ["Label-flip detector unavailable (encoder weights missing)."]),
+                "coverage": {"data": "COVERED" if flip_ok else "PARTIAL", "model": "NOT_SUPPORTED",
+                             "provenance": "NOT_SUPPORTED", "drift": "NOT_SUPPORTED"},
+                "dispositions": [], "assessment_id": asm["assessment_id"], "asset_id": asset["asset_id"],
+            }
+            self.store.put("incident", iid, inc, parent=asm["assessment_id"], seq=seq)
         self.audit.append("INCIDENT_OPENED", [iid] + inc["finding_ids"], {"severity": sev})
         return inc
 
@@ -257,8 +266,11 @@ class DataIntegrityService:
         nodes = [{"id": c, "type": "CONTRIBUTOR"}, {"id": asset["asset_id"], "type": "DATASET", "label": asset["name"][:28]}]
         edges = [{"source": c, "target": asset["asset_id"], "relation": "SUBMITTED"}]
         for fid in inc["finding_ids"]:
-            f = self.get("finding", fid)
-            ev = max((self.store.get("evidence", e) for e in f["evidence_ids"]), key=lambda e: e["confidence"])
+            f = self.store.get("finding", fid)
+            evs = [e for e in (self.store.get("evidence", x) for x in (f or {}).get("evidence_ids", [])) if e]
+            if not evs:
+                continue  # a missing record should drop one node, not 500 the whole graph
+            ev = max(evs, key=lambda e: e["confidence"])
             nodes.append({"id": ev["evidence_id"], "type": "EVIDENCE", "label": f["detector"]})
             edges.append({"source": ev["evidence_id"], "target": asset["asset_id"], "relation": "FLAGS"})
         return {"nodes": nodes, "edges": edges}
@@ -271,24 +283,29 @@ class DataIntegrityService:
         return d
 
     def dispose(self, finding_id: str, action: str, reason: str, actor_id: str) -> dict:
-        f = self.get("finding", finding_id)
-        seq = self.store.next_seq("disposition")
-        ev = self.audit.append(f"DISPOSITION_{action}", [finding_id] + f["affected_asset_ids"], {"reason": reason}, actor_id=actor_id)
-        d = {"disposition_id": f"DSP-{seq}", "finding_id": finding_id, "action": action, "reason": reason,
-             "actor_id": actor_id, "created_at": ev["timestamp"], "audit_event_id": ev["event_id"]}
-        self.store.put("disposition", d["disposition_id"], d, parent=finding_id, seq=seq)
-        f["status"] = "CLOSED" if action in ("ACCEPT", "QUARANTINE", "ROLLBACK") else "UNDER_REVIEW"
-        self.store.put("finding", finding_id, f)
-        if action == "QUARANTINE":
-            for aid in f["affected_asset_ids"]:
-                a = self.store.get("asset", aid)
-                if a:
-                    a["status"] = "QUARANTINED"
-                    self.store.put("asset", aid, a)
-        if f.get("incident_id"):
-            inc = self.store.get("incident", f["incident_id"])
-            if inc:
-                inc["dispositions"].append(d)
-                inc["state"] = "HUMAN_DISPOSITION"
-                self.store.put("incident", inc["incident_id"], inc)
+        # One transaction for the whole read-modify-write: two analysts acting at once
+        # must not drop each other's entry from incident["dispositions"].
+        with self.store.transaction():
+            f = self.get("finding", finding_id)
+            if f["status"] == "CLOSED":
+                raise ApiError(409, "FINDING_CLOSED", f"finding {finding_id} is already CLOSED; record a new assessment instead")
+            seq = self.store.next_seq("disposition")
+            ev = self.audit.append(f"DISPOSITION_{action}", [finding_id] + f["affected_asset_ids"], {"reason": reason}, actor_id=actor_id)
+            d = {"disposition_id": f"DSP-{seq}", "finding_id": finding_id, "action": action, "reason": reason,
+                 "actor_id": actor_id, "created_at": ev["timestamp"], "audit_event_id": ev["event_id"]}
+            self.store.put("disposition", d["disposition_id"], d, parent=finding_id, seq=seq)
+            f["status"] = "CLOSED" if action in ("ACCEPT", "QUARANTINE", "ROLLBACK") else "UNDER_REVIEW"
+            self.store.put("finding", finding_id, f)
+            if action == "QUARANTINE":
+                for aid in f["affected_asset_ids"]:
+                    a = self.store.get("asset", aid)
+                    if a:
+                        a["status"] = "QUARANTINED"
+                        self.store.put("asset", aid, a)
+            if f.get("incident_id"):
+                inc = self.store.get("incident", f["incident_id"])
+                if inc:
+                    inc["dispositions"].append(d)
+                    inc["state"] = "HUMAN_DISPOSITION"
+                    self.store.put("incident", inc["incident_id"], inc)
         return d
